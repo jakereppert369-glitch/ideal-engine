@@ -1,0 +1,914 @@
+"""
+Pump.fun Early Moon Predictor
+================================
+
+This module provides a framework for monitoring new Pump.fun launches on the
+Solana blockchain, collecting on‑chain and market data from Moralis and
+Birdeye APIs, calculating predictive signals described in the user specification,
+scoring tokens, and producing ranked predictions.  It is designed as a
+reference implementation only – it does **not** execute trades or perform
+financial transactions.  Users must supply their own API keys for Moralis and
+Birdeye and run the script in an environment where network access to those
+services is permitted.
+
+Overview
+--------
+
+The code is structured around a ``PumpFunPredictor`` class which performs
+the following high‑level tasks:
+
+1. Polling the Moralis ``pumpfun/new`` endpoint to discover new tokens and
+   gather metadata such as mint address, token name, symbol, creation
+   timestamp, bonding curve progress, number of holders, and social links.
+2. Fetching swap histories for each token using Moralis' ``swaps`` endpoint
+   to compute buy and sell volumes, trade counts, and identify wallet
+   participation.
+3. Calling Birdeye's price and volume endpoints to obtain current price,
+   short‑term price changes, trade volume statistics and liquidity figures.
+4. Calculating a suite of predictive signals (buy velocity, holder growth,
+   buy/sell imbalance, whale clustering, liquidity growth, social presence,
+   creator reputation, wallet distribution pattern and a meta signal) based
+   on the collected data.
+5. Scoring each token by combining the individual signal scores according to
+   the rules supplied in the prompt and generating a moon probability and
+   confidence assessment.
+6. Persisting all raw metrics, calculated signals and final predictions in
+   a SQLite database for later analysis.
+
+Important
+---------
+
+*This script is provided for educational purposes only.  It does not
+ constitute financial advice and should not be used as the sole basis for
+ making investment decisions.  Cryptocurrency markets are extremely
+ volatile; always do your own research and consult a qualified financial
+ professional before investing.*
+
+The predictor does not place trades; it simply analyses publicly available
+data.  Users wishing to turn this into an automated trading strategy should
+exercise caution and ensure they comply with all applicable laws and
+regulations.  See the accompanying report for further discussion of data
+sources and algorithmic considerations.
+"""
+
+from __future__ import annotations
+
+import datetime
+import os
+import sqlite3
+import time
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+import requests
+import logging
+
+
+###############################################################################
+# Configuration
+###############################################################################
+
+# Moralis API configuration.  Users must insert their own API key here or set
+# the ``MORALIS_API_KEY`` environment variable.  See Moralis documentation
+# 【161922810763351†L96-L108】 for details on the pump.fun new tokens endpoint and
+# how to obtain an API key.
+MORALIS_API_KEY: str = os.getenv("MORALIS_API_KEY", "YOUR_MORALIS_API_KEY")
+
+# Birdeye API configuration.  Users must insert their own API key here or set
+# the ``BIRDEYE_API_KEY`` environment variable.  The Birdeye price endpoint is
+# documented in community sources; e.g. a StackExchange answer shows how to
+# call ``https://public-api.birdeye.so/defi/price`` with ``include_liquidity``
+# and your API key via the ``X-API-KEY`` header【717834572433571†L193-L233】.
+BIRDEYE_API_KEY: str = os.getenv("BIRDEYE_API_KEY", "YOUR_BIRDEYE_API_KEY")
+
+# Database file used to persist raw metrics and predictions.  SQLite is a
+# convenient choice for single‑user workloads and requires no external
+# infrastructure.
+DATABASE_PATH: str = os.getenv("PUMPFUN_DB_PATH", "pumpfun_predictions.db")
+
+# Logging configuration.  Adjust the log level to DEBUG for verbose output.
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+logger = logging.getLogger(__name__)
+
+
+###############################################################################
+# Data structures
+###############################################################################
+
+@dataclass
+class TokenMetrics:
+    """Container for raw metrics collected from external APIs."""
+    mint_address: str
+    token_name: str
+    symbol: str
+    launch_timestamp: datetime.datetime
+    creator_wallet: str
+    bonding_curve_progress: float
+    sol_bonded: float
+    buy_count: int
+    sell_count: int
+    buy_volume: float
+    sell_volume: float
+    holder_count: int
+    twitter_link: Optional[str]
+    telegram_link: Optional[str]
+    website_link: Optional[str]
+    price: Optional[float] = None
+    price_change_1m: Optional[float] = None
+    price_change_5m: Optional[float] = None
+    price_change_15m: Optional[float] = None
+    volume_1m: Optional[float] = None
+    volume_5m: Optional[float] = None
+    volume_15m: Optional[float] = None
+    liquidity: Optional[float] = None
+    trade_count: Optional[int] = None
+    buy_trades: Optional[int] = None
+    sell_trades: Optional[int] = None
+    trader_wallet_addresses: Optional[List[str]] = field(default_factory=list)
+    trade_sizes: Optional[List[float]] = field(default_factory=list)
+    trade_timestamps: Optional[List[int]] = field(default_factory=list)
+
+
+@dataclass
+class SignalScores:
+    """Container for individual signal scores and flags."""
+    buy_velocity: int = 0
+    holder_growth: int = 0
+    buy_sell_imbalance: int = 0
+    whale: int = 0
+    liquidity_growth: int = 0
+    social: int = 0
+    creator: int = 0
+    distribution: int = 0
+    meta: int = 0
+    risk_penalty: int = 0
+
+    def total_score(self) -> int:
+        """Compute the clamped total score (0 ≤ score ≤ 100)."""
+        score = (
+            self.buy_velocity + self.holder_growth + self.buy_sell_imbalance
+            + self.whale + self.liquidity_growth + self.social + self.creator
+            + self.distribution + self.meta - self.risk_penalty
+        )
+        return max(0, min(score, 100))
+
+
+@dataclass
+class PredictionOutput:
+    """Structure representing the final prediction for a token."""
+    token_name: str
+    mint_address: str
+    minutes_since_launch: float
+    score: int
+    moon_probability: float
+    confidence: float
+    active_signals: List[str]
+    wallet_distribution_summary: str
+    whale_activity: str
+    risk_flags: List[str]
+    recommendation: str
+
+
+###############################################################################
+# Predictor implementation
+###############################################################################
+
+class PumpFunPredictor:
+    """High‑level class orchestrating data collection, signal calculation and
+    prediction for pump.fun tokens."""
+
+    def __init__(self, moralis_api_key: str = MORALIS_API_KEY, birdeye_api_key: str = BIRDEYE_API_KEY, db_path: str = DATABASE_PATH) -> None:
+        self.moralis_api_key = moralis_api_key
+        self.birdeye_api_key = birdeye_api_key
+        self.db_path = db_path
+        self._ensure_database()
+
+    # -------------------------------------------------------------------------
+    # Database setup
+    # -------------------------------------------------------------------------
+    def _ensure_database(self) -> None:
+        """Create database tables if they do not exist."""
+        conn = sqlite3.connect(self.db_path)
+        cur = conn.cursor()
+        # Table for raw metrics
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS token_metrics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                mint_address TEXT UNIQUE,
+                token_name TEXT,
+                symbol TEXT,
+                launch_timestamp TEXT,
+                creator_wallet TEXT,
+                bonding_curve_progress REAL,
+                sol_bonded REAL,
+                buy_count INTEGER,
+                sell_count INTEGER,
+                buy_volume REAL,
+                sell_volume REAL,
+                holder_count INTEGER,
+                twitter_link TEXT,
+                telegram_link TEXT,
+                website_link TEXT,
+                price REAL,
+                price_change_1m REAL,
+                price_change_5m REAL,
+                price_change_15m REAL,
+                volume_1m REAL,
+                volume_5m REAL,
+                volume_15m REAL,
+                liquidity REAL,
+                trade_count INTEGER,
+                buy_trades INTEGER,
+                sell_trades INTEGER,
+                trader_wallet_addresses TEXT,
+                trade_sizes TEXT,
+                trade_timestamps TEXT,
+                inserted_at TEXT
+            )
+            """
+        )
+        # Table for predictions
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS token_predictions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                mint_address TEXT,
+                token_name TEXT,
+                minutes_since_launch REAL,
+                score INTEGER,
+                moon_probability REAL,
+                confidence REAL,
+                active_signals TEXT,
+                wallet_distribution_summary TEXT,
+                whale_activity TEXT,
+                risk_flags TEXT,
+                recommendation TEXT,
+                created_at TEXT
+            )
+            """
+        )
+        conn.commit()
+        conn.close()
+
+    # -------------------------------------------------------------------------
+    # Data collection
+    # -------------------------------------------------------------------------
+    def fetch_new_tokens(self) -> List[Dict[str, object]]:
+        """Query Moralis for newly launched pump.fun tokens.
+
+        Moralis exposes a ``/token/mainnet/exchange/pumpfun/new`` endpoint that
+        returns an array of tokens with fields like ``tokenAddress``, ``name``,
+        ``symbol`` and ``createdAt``【161922810763351†L96-L108】.  You must pass
+        your API key in the ``X-API-Key`` header.  See Moralis documentation for
+        details on rate limits.
+
+        Returns
+        -------
+        list
+            A list of raw token dictionaries.  If the request fails, an empty
+            list is returned and an error logged.
+        """
+        url = "https://solana-gateway.moralis.io/token/mainnet/exchange/pumpfun/new"
+        headers = {
+            "X-API-Key": self.moralis_api_key,
+            "Accept": "application/json",
+        }
+        try:
+            response = requests.get(url, headers=headers, timeout=10)
+            response.raise_for_status()
+            data = response.json()
+            return data.get("result", []) if isinstance(data, dict) else data
+        except Exception as exc:
+            logger.error(f"Error fetching new tokens from Moralis: {exc}")
+            return []
+
+    def fetch_token_swaps(self, mint_address: str, limit: int = 200) -> List[Dict[str, object]]:
+        """Fetch recent swap events for a token.
+
+        The Moralis ``swaps`` endpoint returns swap history for a given token
+        address including fields ``transactionHash``, ``blockTime``, ``tokenIn``,
+        ``tokenOut``, ``walletAddress`` and ``swapType`` (BUY or SELL)
+        【494355081095966†L176-L200】.  This data is crucial for computing buy/sell
+        counts and volumes as well as identifying trader wallets.  The number of
+        events returned can be limited via the ``limit`` parameter.
+
+        Parameters
+        ----------
+        mint_address : str
+            The token's mint address.
+        limit : int, optional
+            Maximum number of swap events to retrieve.
+
+        Returns
+        -------
+        list
+            A list of swap event dictionaries.  Each item in the list
+            corresponds to a swap transaction.
+        """
+        url = f"https://solana-gateway.moralis.io/token/mainnet/{mint_address}/swaps"
+        headers = {
+            "X-API-Key": self.moralis_api_key,
+            "Accept": "application/json",
+        }
+        params = {
+            "limit": limit,
+        }
+        try:
+            resp = requests.get(url, headers=headers, params=params, timeout=10)
+            resp.raise_for_status()
+            data = resp.json()
+            return data.get("result", []) if isinstance(data, dict) else data
+        except Exception as exc:
+            logger.error(f"Error fetching swap data for {mint_address}: {exc}")
+            return []
+
+    def fetch_birdeye_price(self, mint_address: str) -> Optional[Dict[str, object]]:
+        """Retrieve the latest price and liquidity from Birdeye.
+
+        The Birdeye price endpoint can be called at
+        ``https://public-api.birdeye.so/defi/price`` with query parameters
+        ``address`` (token mint address) and ``include_liquidity=true``.  The
+        API key must be supplied in the ``X-API-KEY`` header【717834572433571†L193-L233】.
+        The response contains a ``data`` object with fields like ``value``
+        (price) and, when ``include_liquidity`` is true, liquidity information.
+
+        Parameters
+        ----------
+        mint_address : str
+            The token's mint address.
+
+        Returns
+        -------
+        dict or None
+            A dictionary with price and liquidity information or ``None`` if
+            retrieval fails.
+        """
+        url = "https://public-api.birdeye.so/defi/price"
+        headers = {
+            "X-API-KEY": self.birdeye_api_key,
+        }
+        params = {
+            "address": mint_address,
+            "include_liquidity": "true",
+        }
+        try:
+            resp = requests.get(url, headers=headers, params=params, timeout=10)
+            resp.raise_for_status()
+            data = resp.json()
+            return data.get("data")
+        except Exception as exc:
+            logger.error(f"Error fetching price from Birdeye for {mint_address}: {exc}")
+            return None
+
+    def fetch_birdeye_price_stats(self, mint_address: str, intervals: List[str] = ["1m", "5m", "15m"]) -> Optional[Dict[str, object]]:
+        """Retrieve price change and volume statistics over multiple intervals.
+
+        Birdeye provides a ``price/stats/single`` endpoint (v3) which returns
+        price statistics for up to eight time intervals, such as 1m, 5m and 15m.
+        The endpoint accepts ``address`` and ``intervals`` parameters.  Some
+        third‑party documentation hints that passing minute intervals (e.g. 1, 5,
+        15) will return percentage price change and volume metrics【574622663298554†L118-L160】.
+        This function attempts to call that endpoint.  If the endpoint is
+        unavailable or returns an error, ``None`` is returned.
+
+        Parameters
+        ----------
+        mint_address : str
+            The token's mint address.
+        intervals : list of str, optional
+            Intervals to request.  Values should be strings representing
+            minutes (e.g. "1m", "5m").
+
+        Returns
+        -------
+        dict or None
+            A dictionary with price and volume statistics keyed by interval.
+        """
+        url = "https://public-api.birdeye.so/defi/v3/price/stats/single"
+        headers = {
+            "X-API-KEY": self.birdeye_api_key,
+        }
+        params = {
+            "address": mint_address,
+            "intervals": ",".join(intervals),
+        }
+        try:
+            resp = requests.get(url, headers=headers, params=params, timeout=10)
+            if resp.status_code != 200:
+                # Some API versions might use a different path; skip gracefully.
+                raise ValueError(f"Non-200 response: {resp.status_code}")
+            data = resp.json()
+            return data.get("data")
+        except Exception as exc:
+            logger.warning(f"Price stats endpoint unavailable for {mint_address}: {exc}")
+            return None
+
+    # -------------------------------------------------------------------------
+    # Signal calculations
+    # -------------------------------------------------------------------------
+    def calculate_signals(self, metrics: TokenMetrics) -> Tuple[SignalScores, List[str], List[str]]:
+        """Compute all signals for a token and return scores and flags.
+
+        The scoring logic follows the rules defined in the prompt.  For each
+        signal, we update the corresponding field in a ``SignalScores`` object
+        and record which signals are active (positive) or flagged as risky.
+
+        Returns
+        -------
+        (SignalScores, list of str, list of str)
+            A tuple containing the SignalScores instance, a list of active
+            signal names, and a list of risk flags.
+        """
+        scores = SignalScores()
+        active_signals: List[str] = []
+        risk_flags: List[str] = []
+
+        # ---------------------------------------------------------------------
+        # Signal 1 – Buy Velocity Spike
+        # We compute buy velocity over 1m and 5m windows from trade_count or
+        # buy_trades metrics when available.  A strong signal triggers when
+        # buy_velocity_5m > 20 and buy velocity is increasing.  Since we may not
+        # have multiple time samples within this simple function, we use the
+        # provided volumes as proxies: if the 5‑minute buy trades exceed 20 and
+        # buy trades > sell trades, we award +20.  This is a simplified
+        # implementation; production code should maintain a time series of
+        # metrics to compute acceleration.
+        if metrics.buy_trades is not None and metrics.buy_trades > 0:
+            # We assume ``trade_count`` and ``buy_trades`` cover a recent period.
+            if metrics.buy_trades >= 20 and (metrics.buy_trades > (metrics.sell_trades or 0)):
+                scores.buy_velocity = 20
+                active_signals.append("BUY_VELOCITY_SPIKE")
+
+        # ---------------------------------------------------------------------
+        # Signal 2 – Holder Growth Rate
+        # We need new holders per minute over the last 5 minutes.  Without
+        # historical data, we approximate growth by comparing current holder_count
+        # against previous value stored in the database.  A strong signal occurs
+        # when holder growth rate > 10 wallets per minute: i.e., at least 50 new
+        # holders in 5 minutes.  If we have previous metrics, compute the
+        # difference; otherwise skip.
+        growth_rate_estimate = None
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT holder_count, inserted_at FROM token_metrics WHERE mint_address=? ORDER BY id DESC LIMIT 1",
+                (metrics.mint_address,)
+            )
+            row = cur.fetchone()
+            conn.close()
+            if row:
+                prev_holder_count, inserted_at_str = row
+                prev_time = datetime.datetime.fromisoformat(inserted_at_str)
+                minutes_elapsed = (datetime.datetime.utcnow() - prev_time).total_seconds() / 60
+                if minutes_elapsed > 0:
+                    growth_rate_estimate = (metrics.holder_count - prev_holder_count) / minutes_elapsed
+        except Exception:
+            # Database read errors should not crash the predictor
+            pass
+        if growth_rate_estimate is not None and growth_rate_estimate > 10:
+            scores.holder_growth = 15
+            active_signals.append("HOLDER_GROWTH_RATE")
+
+        # ---------------------------------------------------------------------
+        # Signal 3 – Buy/Sell Imbalance
+        # We calculate buy_sell_ratio = buy_trades / max(sell_trades, 1).  A
+        # strong signal triggers when this ratio > 8.
+        if metrics.buy_trades is not None and metrics.sell_trades is not None:
+            buy_sell_ratio = metrics.buy_trades / max(metrics.sell_trades, 1)
+            if buy_sell_ratio > 8:
+                scores.buy_sell_imbalance = 15
+                active_signals.append("BUY_SELL_IMBALANCE")
+
+        # ---------------------------------------------------------------------
+        # Signal 4 – Smart Money Cluster (Whale detection)
+        # We assume we maintain a set of known whale addresses (to be provided
+        # externally) and check if at least two of them appear in the trader
+        # wallets list within the first 5 minutes.  We also consider the time
+        # when the first whale appeared if trade timestamps are available.  If
+        # whales exit early (detected by large sells), we penalise later.
+        known_whales = self.get_known_whale_addresses()
+        if metrics.trader_wallet_addresses:
+            whale_addresses = [addr for addr in metrics.trader_wallet_addresses if addr in known_whales]
+            if len(set(whale_addresses)) >= 2:
+                # Determine the earliest whale entry time (in seconds since launch)
+                if metrics.trade_timestamps:
+                    earliest_ts = min([
+                        ts for addr, ts in zip(metrics.trader_wallet_addresses, metrics.trade_timestamps) if addr in known_whales
+                    ])
+                    first_whale_entry_seconds = earliest_ts - int(metrics.launch_timestamp.timestamp())
+                else:
+                    first_whale_entry_seconds = None
+                if first_whale_entry_seconds is None or first_whale_entry_seconds < 300:
+                    scores.whale = 20
+                    active_signals.append("SMART_MONEY_CLUSTER")
+        # Note: whale exits or dumps would be detected in risk flags below.
+
+        # ---------------------------------------------------------------------
+        # Signal 5 – Liquidity Growth
+        # We need to check if liquidity increases over the last 5 minutes.  With
+        # limited historical data, we compare current liquidity against the last
+        # recorded value in the database.  If liquidity has increased and volume
+        # is increasing (volume_5m > volume_15m?), award +10.
+        liquidity_change_positive = False
+        volume_increasing = False
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT liquidity, volume_15m, inserted_at FROM token_metrics WHERE mint_address=? ORDER BY id DESC LIMIT 1",
+                (metrics.mint_address,),
+            )
+            row = cur.fetchone()
+            conn.close()
+            if row:
+                prev_liquidity, prev_volume_15m, inserted_at_str = row
+                if prev_liquidity is not None and metrics.liquidity is not None:
+                    liquidity_change_positive = metrics.liquidity > prev_liquidity
+                if prev_volume_15m is not None and metrics.volume_15m is not None:
+                    volume_increasing = metrics.volume_5m is not None and metrics.volume_5m > prev_volume_15m
+        except Exception:
+            pass
+        if liquidity_change_positive and volume_increasing:
+            scores.liquidity_growth = 10
+            active_signals.append("LIQUIDITY_GROWTH")
+
+        # ---------------------------------------------------------------------
+        # Signal 6 – Social Presence
+        # Award +10 if either a Twitter or Telegram link exists within the first
+        # 10 minutes after launch.  We assume the current metrics were collected
+        # within 20 minutes of launch, as defined by the analysis window.
+        if (metrics.twitter_link or metrics.telegram_link) and self._minutes_since_launch(metrics.launch_timestamp) <= 10:
+            scores.social = 10
+            active_signals.append("SOCIAL_PRESENCE")
+
+        # ---------------------------------------------------------------------
+        # Signal 7 – Creator Wallet Reputation
+        # We look up the number of past launches by the creator and how many of
+        # them were successful (i.e. reached a certain threshold).  For a quick
+        # approximation, we count how many rows in our database share the same
+        # creator_wallet.  A strong signal occurs if the creator launched at
+        # least two tokens and at least one reached a high score (>70) in the
+        # past.  This encourages reuse of reputable creators.
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT COUNT(*), SUM(CASE WHEN score>=70 THEN 1 ELSE 0 END) FROM token_predictions WHERE mint_address IN (SELECT mint_address FROM token_metrics WHERE creator_wallet=?)",
+                (metrics.creator_wallet,),
+            )
+            row = cur.fetchone()
+            conn.close()
+            if row:
+                creator_launch_count, creator_successful_tokens = row
+                if creator_launch_count >= 2 and creator_successful_tokens >= 1:
+                    scores.creator = 10
+                    active_signals.append("CREATOR_REPUTATION")
+        except Exception:
+            pass
+
+        # ---------------------------------------------------------------------
+        # Wallet Distribution Pattern (Critical)
+        # We divide trade sizes into small (<0.5 SOL), medium (0.5–3 SOL) and
+        # large (>3 SOL) tiers.  A healthy distribution has 60–75% small,
+        # 20–30% medium, and 5–10% large wallets, with 1–3 large buyers and the
+        # top 10 wallets holding less than 40% of total buys.  A bad
+        # distribution penalises the score if the top 5 wallets control more
+        # than 60% or a single wallet exceeds 40%.
+        distribution_summary = ""
+        if metrics.trade_sizes:
+            total_volume = sum(metrics.trade_sizes)
+            if total_volume > 0:
+                small = [v for v in metrics.trade_sizes if v < 0.5]
+                medium = [v for v in metrics.trade_sizes if 0.5 <= v <= 3]
+                large = [v for v in metrics.trade_sizes if v > 3]
+                small_pct = len(small) / len(metrics.trade_sizes) * 100
+                medium_pct = len(medium) / len(metrics.trade_sizes) * 100
+                large_pct = len(large) / len(metrics.trade_sizes) * 100
+                largest_wallet = max(metrics.trade_sizes)
+                sorted_sizes = sorted(metrics.trade_sizes, reverse=True)
+                top10_share = sum(sorted_sizes[:10]) / total_volume * 100
+                top5_share = sum(sorted_sizes[:5]) / total_volume * 100
+                large_wallet_count = len(large)
+                distribution_summary = (
+                    f"small={small_pct:.1f}%, medium={medium_pct:.1f}%, large={large_pct:.1f}%, "
+                    f"largest_wallet={largest_wallet:.2f} SOL, top10_share={top10_share:.1f}%"
+                )
+                # Healthy pattern
+                if (
+                    small_pct >= 60 and small_pct <= 75 and
+                    1 <= large_wallet_count <= 3 and
+                    top10_share < 40
+                ):
+                    scores.distribution = 15
+                    active_signals.append("WALLET_DISTRIBUTION_HEALTHY")
+                # Bad distribution
+                if top5_share > 60 or largest_wallet / total_volume * 100 > 40:
+                    scores.distribution -= 20
+                    risk_flags.append("WALLET_CONCENTRATION")
+
+        # ---------------------------------------------------------------------
+        # Meta Signal – Organic Demand
+        # If volume is increasing and holders are increasing, we award +10.  If
+        # volume increases but holder count stays flat, we penalise -15.  The
+        # earlier database lookup computed growth_rate_estimate; we also compare
+        # volume_5m against volume_15m for trend.
+        if metrics.volume_5m is not None and metrics.volume_15m is not None:
+            volume_trend_up = metrics.volume_5m > metrics.volume_15m
+        else:
+            volume_trend_up = False
+        holders_trend_up = growth_rate_estimate is not None and growth_rate_estimate > 0
+        if volume_trend_up and holders_trend_up:
+            scores.meta = 10
+            active_signals.append("ORGANIC_DEMAND")
+        elif volume_trend_up and not holders_trend_up:
+            scores.meta -= 15
+            risk_flags.append("CIRCULAR_TRADING")
+
+        # ---------------------------------------------------------------------
+        # Risk Detection
+        # Additional risk flags can be added here.  For example, if sudden sell
+        # bursts occur (sell_trades spikes), liquidity collapses (liquidity
+        # decrease > threshold), creator wallet dumping (large sells by
+        # creator), or wallet concentration issues detected above, we penalise
+        # risk_penalty accordingly.  In this basic implementation, we use
+        # distribution-related flags as risk penalties.
+        if "WALLET_CONCENTRATION" in risk_flags:
+            scores.risk_penalty += 20
+
+        return scores, active_signals, risk_flags
+
+    # -------------------------------------------------------------------------
+    # Utility methods
+    # -------------------------------------------------------------------------
+    def _minutes_since_launch(self, launch_timestamp: datetime.datetime) -> float:
+        """Compute minutes elapsed since a token's launch."""
+        return (datetime.datetime.utcnow() - launch_timestamp).total_seconds() / 60
+
+    def get_known_whale_addresses(self) -> List[str]:
+        """Return a list of known whale wallet addresses.
+
+        In a production system, this list could be maintained by analysing
+        historical on‑chain activity or by importing addresses from a curated
+        dataset.  Here we return an empty list by default.  Users should
+        populate this method with their own known whale addresses.
+        """
+        return []  # Placeholder
+
+    # -------------------------------------------------------------------------
+    # Prediction process
+    # -------------------------------------------------------------------------
+    def process_token(self, token_info: Dict[str, object]) -> Optional[PredictionOutput]:
+        """Process a single token: collect metrics, calculate signals, persist
+        data and return a prediction."""
+        # Extract basic metadata from the Moralis response
+        mint_address = token_info.get("tokenAddress") or token_info.get("mint_address")
+        token_name = token_info.get("name") or token_info.get("token_name")
+        symbol = token_info.get("symbol") or token_info.get("symbol")
+        created_at_str = token_info.get("createdAt") or token_info.get("launch_timestamp")
+        if not mint_address or not created_at_str:
+            logger.warning("Token info missing required fields; skipping")
+            return None
+        try:
+            # Parse RFC3339 timestamp to datetime
+            launch_timestamp = datetime.datetime.fromisoformat(created_at_str.replace("Z", "+00:00"))
+        except Exception:
+            logger.error(f"Invalid timestamp format for {mint_address}: {created_at_str}")
+            return None
+
+        # Skip tokens older than 60 minutes (outside analysis window)
+        if self._minutes_since_launch(launch_timestamp) > 60:
+            return None
+
+        # Populate default values for metrics
+        metrics = TokenMetrics(
+            mint_address=mint_address,
+            token_name=token_name,
+            symbol=symbol,
+            launch_timestamp=launch_timestamp,
+            creator_wallet=token_info.get("creatorAddress") or token_info.get("creator_wallet") or "",
+            bonding_curve_progress=float(token_info.get("bondingProgress", 0)),
+            sol_bonded=float(token_info.get("marketCap", 0)) if token_info.get("marketCap") else 0.0,
+            buy_count=0,
+            sell_count=0,
+            buy_volume=0.0,
+            sell_volume=0.0,
+            holder_count=int(token_info.get("holders", 0)),
+            twitter_link=token_info.get("twitterLink"),
+            telegram_link=token_info.get("telegramLink"),
+            website_link=token_info.get("websiteLink"),
+        )
+
+        # Collect swap events
+        swaps = self.fetch_token_swaps(mint_address)
+        for swap in swaps:
+            swap_type = swap.get("swapType")
+            amount_in = self._parse_amount(swap.get("tokenIn", {}))
+            amount_out = self._parse_amount(swap.get("tokenOut", {}))
+            # Determine which side of the trade is SOL; pump.fun uses SOL as base.
+            # If ``swapType`` is BUY, ``tokenIn`` is SOL and ``tokenOut`` is token.
+            # For SELL, ``tokenIn`` is token and ``tokenOut`` is SOL.  Use the
+            # SOL amount as trade size.
+            sol_amount = amount_in if swap_type == "BUY" else amount_out
+            wallet_address = swap.get("walletAddress")
+            metrics.trade_timestamps.append(int(swap.get("blockTime", 0)))
+            metrics.trader_wallet_addresses.append(wallet_address)
+            metrics.trade_sizes.append(sol_amount)
+            if swap_type == "BUY":
+                metrics.buy_count += 1
+                metrics.buy_volume += sol_amount
+            elif swap_type == "SELL":
+                metrics.sell_count += 1
+                metrics.sell_volume += sol_amount
+
+        metrics.buy_trades = metrics.buy_count
+        metrics.sell_trades = metrics.sell_count
+        metrics.trade_count = metrics.buy_count + metrics.sell_count
+
+        # Fetch price and liquidity data
+        price_data = self.fetch_birdeye_price(mint_address)
+        if price_data:
+            metrics.price = price_data.get("value")
+            metrics.liquidity = price_data.get("liquidity")
+
+        # Fetch price stats for multiple intervals
+        stats_data = self.fetch_birdeye_price_stats(mint_address)
+        if stats_data:
+            # The structure of stats_data is expected to be a dict keyed by interval
+            # with subfields ``priceChange`` and ``volume``.  This may vary; adjust
+            # accordingly based on API documentation.
+            for interval, entry in stats_data.items():
+                if interval.endswith("m"):
+                    minutes = interval
+                    price_change_key = f"price_change_{minutes}"
+                    volume_key = f"volume_{minutes}"
+                    metrics.__dict__[price_change_key] = entry.get("priceChange")
+                    metrics.__dict__[volume_key] = entry.get("volume")
+
+        # Compute signals
+        scores, active_signals, risk_flags = self.calculate_signals(metrics)
+        total_score = scores.total_score()
+        moon_probability = total_score / 100.0
+        # Confidence is heuristically tied to number of active signals (0–1 scale)
+        confidence = min(1.0, len(active_signals) / 7.0)
+        # Determine recommendation based on score thresholds
+        if total_score >= 70:
+            recommendation = "HIGH_POTENTIAL"
+        elif total_score >= 40:
+            recommendation = "WATCH"
+        else:
+            recommendation = "AVOID"
+        # Build distribution summary if not already set (for tokens with no trades)
+        distribution_summary = metrics.distribution_summary if hasattr(metrics, "distribution_summary") else ""
+
+        prediction = PredictionOutput(
+            token_name=token_name,
+            mint_address=mint_address,
+            minutes_since_launch=self._minutes_since_launch(launch_timestamp),
+            score=total_score,
+            moon_probability=moon_probability,
+            confidence=confidence,
+            active_signals=active_signals,
+            wallet_distribution_summary=distribution_summary,
+            whale_activity="Present" if scores.whale > 0 else "Absent",
+            risk_flags=risk_flags,
+            recommendation=recommendation,
+        )
+
+        # Persist raw metrics and prediction
+        self._persist_metrics(metrics)
+        self._persist_prediction(prediction)
+
+        return prediction
+
+    def _parse_amount(self, token_obj: Dict[str, object]) -> float:
+        """Extract SOL amount from Moralis swap token objects.
+
+        The token object includes ``amount`` and ``decimals`` fields.  We
+        convert the integer amount into a floating point number by dividing
+        ``amount`` by 10^``decimals``.
+        """
+        try:
+            amount = float(token_obj.get("amount", 0))
+            decimals = int(token_obj.get("decimals", 9))
+            return amount / (10 ** decimals)
+        except Exception:
+            return 0.0
+
+    def _persist_metrics(self, metrics: TokenMetrics) -> None:
+        """Insert raw metrics into the database."""
+        conn = sqlite3.connect(self.db_path)
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT OR REPLACE INTO token_metrics (
+                mint_address, token_name, symbol, launch_timestamp, creator_wallet,
+                bonding_curve_progress, sol_bonded, buy_count, sell_count,
+                buy_volume, sell_volume, holder_count, twitter_link, telegram_link,
+                website_link, price, price_change_1m, price_change_5m,
+                price_change_15m, volume_1m, volume_5m, volume_15m, liquidity,
+                trade_count, buy_trades, sell_trades, trader_wallet_addresses,
+                trade_sizes, trade_timestamps, inserted_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                metrics.mint_address,
+                metrics.token_name,
+                metrics.symbol,
+                metrics.launch_timestamp.isoformat(),
+                metrics.creator_wallet,
+                metrics.bonding_curve_progress,
+                metrics.sol_bonded,
+                metrics.buy_count,
+                metrics.sell_count,
+                metrics.buy_volume,
+                metrics.sell_volume,
+                metrics.holder_count,
+                metrics.twitter_link,
+                metrics.telegram_link,
+                metrics.website_link,
+                metrics.price,
+                metrics.price_change_1m,
+                metrics.price_change_5m,
+                metrics.price_change_15m,
+                metrics.volume_1m,
+                metrics.volume_5m,
+                metrics.volume_15m,
+                metrics.liquidity,
+                metrics.trade_count,
+                metrics.buy_trades,
+                metrics.sell_trades,
+                ",".join(metrics.trader_wallet_addresses) if metrics.trader_wallet_addresses else None,
+                ",".join([f"{v:.8f}" for v in metrics.trade_sizes]) if metrics.trade_sizes else None,
+                ",".join([str(ts) for ts in metrics.trade_timestamps]) if metrics.trade_timestamps else None,
+                datetime.datetime.utcnow().isoformat(),
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+    def _persist_prediction(self, prediction: PredictionOutput) -> None:
+        """Insert the prediction output into the database."""
+        conn = sqlite3.connect(self.db_path)
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO token_predictions (
+                mint_address, token_name, minutes_since_launch, score,
+                moon_probability, confidence, active_signals,
+                wallet_distribution_summary, whale_activity, risk_flags,
+                recommendation, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                prediction.mint_address,
+                prediction.token_name,
+                prediction.minutes_since_launch,
+                prediction.score,
+                prediction.moon_probability,
+                prediction.confidence,
+                ",".join(prediction.active_signals),
+                prediction.wallet_distribution_summary,
+                prediction.whale_activity,
+                ",".join(prediction.risk_flags),
+                prediction.recommendation,
+                datetime.datetime.utcnow().isoformat(),
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+    # -------------------------------------------------------------------------
+    # Main loop entry point
+    # -------------------------------------------------------------------------
+    def run_cycle(self) -> List[PredictionOutput]:
+        """Perform a single data collection and prediction cycle.
+
+        This function retrieves newly launched tokens, processes each one
+        individually, and returns a list of PredictionOutput objects.  It does
+        not loop indefinitely; callers are expected to schedule repeated
+        execution (e.g., every 2 minutes) according to their needs.
+        """
+        predictions: List[PredictionOutput] = []
+        new_tokens = self.fetch_new_tokens()
+        for token_info in new_tokens:
+            try:
+                pred = self.process_token(token_info)
+                if pred:
+                    predictions.append(pred)
+            except Exception as exc:
+                logger.error(f"Error processing token {token_info}: {exc}")
+        # Return predictions sorted by score descending
+        predictions.sort(key=lambda p: p.score, reverse=True)
+        return predictions
+
+
+if __name__ == "__main__":
+    # Example usage: run a single cycle and print predictions.  Replace
+    # ``YOUR_MORALIS_API_KEY`` and ``YOUR_BIRDEYE_API_KEY`` with your actual
+    # API keys or set them via environment variables.
+    predictor = PumpFunPredictor()
+    results = predictor.run_cycle()
+    for pred in results:
+        print(f"{pred.token_name} ({pred.mint_address[:4]}…): score={pred.score}, probability={pred.moon_probability:.2%}, recommendation={pred.recommendation}")
